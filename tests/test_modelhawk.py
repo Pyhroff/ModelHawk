@@ -22,6 +22,7 @@ import pathlib
 import pickle
 import sys
 import tempfile
+import zipfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
@@ -168,6 +169,40 @@ def test_npy_float_array_safe():
     assert stream.severity == "SAFE", f"expected SAFE, got {stream.severity}"
 
 
+
+def test_npy_header_bounds_and_versions():
+    """Reject truncated/oversized headers and parse supported v3 UTF-8 headers."""
+    import struct
+
+    # Truncated version and length fields must fail closed.
+    for data in (b"\x93NUMPY", b"\x93NUMPY\x01\x00\x05"):
+        try:
+            modelhawk._parse_npy_header(data)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"truncated header accepted: {data!r}")
+
+    # An attacker-controlled length must be rejected before header parsing.
+    oversized = (
+        b"\x93NUMPY\x02\x00"
+        + struct.pack("<I", modelhawk._MAX_NPY_HEADER_BYTES + 1)
+    )
+    try:
+        modelhawk._parse_npy_header(oversized)
+    except ValueError as exc:
+        assert "safety limit" in str(exc), str(exc)
+    else:
+        raise AssertionError("oversized NPY header accepted")
+
+    # Version 3 headers use UTF-8; a valid small header must still parse.
+    header = b"{'descr': '<f4', 'fortran_order': False, 'shape': (1,), }\n"
+    v3 = b"\x93NUMPY\x03\x00" + struct.pack("<I", len(header)) + header + b"\x00\x00\x80?"
+    dtype, offset = modelhawk._parse_npy_header(v3)
+    assert dtype == "<f4"
+    assert v3[offset:] == b"\x00\x00\x80?"
+
+
 def test_npy_real_numpy_object_array():
     """Use real numpy (if installed) to write a malicious object array and detect it."""
     try:
@@ -192,6 +227,52 @@ def test_npy_real_numpy_object_array():
         )
 
 
+def test_zip_member_resource_limits():
+    """ZIP scanning must bound decompression and report limit hits as suspicious."""
+    old_member_limit = modelhawk._MAX_ARCHIVE_MEMBER_BYTES
+    old_total_limit = modelhawk._MAX_ARCHIVE_TOTAL_BYTES
+    old_count_limit = modelhawk._MAX_ARCHIVE_MEMBERS
+    try:
+        modelhawk._MAX_ARCHIVE_MEMBER_BYTES = 32
+        modelhawk._MAX_ARCHIVE_TOTAL_BYTES = 48
+        modelhawk._MAX_ARCHIVE_MEMBERS = 100
+        with tempfile.TemporaryDirectory() as d:
+            oversized = os.path.join(d, "oversized.zip")
+            with zipfile.ZipFile(oversized, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                z.writestr("huge.pt", b"A" * 128)
+            report = modelhawk.scan_file(oversized)
+            assert report.verdict == "MEDIUM", (
+                f"oversized ZIP member must be suspicious, got {report.verdict}"
+            )
+            assert any("archive-limit:member-size" in s.label for s in report.streams)
+
+            aggregate = os.path.join(d, "aggregate.zip")
+            with zipfile.ZipFile(aggregate, "w", compression=zipfile.ZIP_STORED) as z:
+                z.writestr("first.bin", b"A" * 24)
+                z.writestr("second.bin", b"B" * 32)
+            report = modelhawk.scan_file(aggregate)
+            assert report.verdict == "MEDIUM", (
+                f"aggregate ZIP limit must be suspicious, got {report.verdict}"
+            )
+            assert any("archive-limit:total-size" in s.label for s in report.streams)
+
+            modelhawk._MAX_ARCHIVE_TOTAL_BYTES = 1024
+            modelhawk._MAX_ARCHIVE_MEMBERS = 1
+            count_limited = os.path.join(d, "count-limited.zip")
+            with zipfile.ZipFile(count_limited, "w", compression=zipfile.ZIP_STORED) as z:
+                z.writestr("one.bin", b"A")
+                z.writestr("two.bin", b"B")
+            report = modelhawk.scan_file(count_limited)
+            assert report.verdict == "MEDIUM", (
+                f"archive member-count limit must be suspicious, got {report.verdict}"
+            )
+            assert any("archive-limit:member-count" in s.label for s in report.streams)
+    finally:
+        modelhawk._MAX_ARCHIVE_MEMBER_BYTES = old_member_limit
+        modelhawk._MAX_ARCHIVE_TOTAL_BYTES = old_total_limit
+        modelhawk._MAX_ARCHIVE_MEMBERS = old_count_limit
+
+
 if __name__ == "__main__":
     tests = [
         test_detection_and_no_false_positives,
@@ -201,7 +282,9 @@ if __name__ == "__main__":
         test_yaml_detection,
         test_npy_object_array_handcrafted,
         test_npy_float_array_safe,
+        test_npy_header_bounds_and_versions,
         test_npy_real_numpy_object_array,
+        test_zip_member_resource_limits,
     ]
     failed = 0
     for fn in tests:
