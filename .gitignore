@@ -10,3 +10,8 @@ PWNED.txt
 !.env.example
 *.key
 *.pem
+
+# Build output
+*.egg-info/
+build/
+dist/

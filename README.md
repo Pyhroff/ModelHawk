@@ -20,7 +20,7 @@ PyTorch saves models with Python's **`pickle`**, and *unpickling* a file (`torch
 - 💣 **The offensive half** (`make_samples.py`) — crafts a real (but harmless) malicious model so you can watch the scanner catch an exploit chain *you* authored.
 - 🧪 **A self-test** that proves detection works on both pickle encodings **and** that scanning never detonates a payload.
 
-Stdlib only. No `torch`, no `numpy`, no network, no install.
+Stdlib only. No `torch`, no `numpy`, no network, no dependencies.
 
 ---
 
@@ -108,17 +108,19 @@ ModelHawk handles both because they were verified empirically, not assumed:
 ## Quickstart
 
 ```bash
-# 1) See the whole story (craft samples -> scan -> disassemble one):
+pip install modelhawk        # or run modelhawk.py from a clone: it is a single stdlib-only file
+
+# 1) See the whole story (craft samples -> scan -> disassemble one), from a clone:
 python demo.py
 
 # 2) Scan a directory of real models (recurses, picks model extensions):
-python modelhawk.py ~/Downloads/models/
+modelhawk ~/Downloads/models/
 
 # 3) CI gate — non-zero exit if anything is HIGH or worse:
-python modelhawk.py model.pt --fail-on HIGH ; echo "exit=$?"
+modelhawk model.pt --fail-on HIGH ; echo "exit=$?"
 
 # 4) Machine-readable:
-python modelhawk.py model.pt --json
+modelhawk model.pt --json
 ```
 
 Useful flags: `--disasm` (full opcode dump for flagged files), `--json`, `--quiet` (only flagged files), `--fail-on {SAFE..CRITICAL}`, `--no-color`.
@@ -127,7 +129,7 @@ Useful flags: `--disasm` (full opcode dump for flagged files), `--json`, `--quie
 
 ## Example output
 
-![terminal demo: modelhawk samples --no-color](docs/assets/demo.svg)
+![terminal demo: modelhawk samples --no-color](https://raw.githubusercontent.com/Pyhroff/ModelHawk/main/docs/assets/demo.svg)
 
 _Real output of `modelhawk.py samples --no-color` after `python demo.py` crafted the samples (ANSI stripped; exits 1 because CRITICAL findings exist). Paths show `posix.system` because this run was on Linux._
 
@@ -226,14 +228,14 @@ ModelHawk/
 
 ## Security research & evaluation
 
-- [Threat model](docs/THREAT_MODEL.md)
-- [Evaluation methodology](docs/EVALUATION.md)
+- [Threat model](https://github.com/Pyhroff/ModelHawk/blob/main/docs/THREAT_MODEL.md)
+- [Evaluation methodology](https://github.com/Pyhroff/ModelHawk/blob/main/docs/EVALUATION.md)
 
 ModelHawk treats the **no-deserialization invariant** as a first-class security property: the scanner should inspect hostile artifacts without executing them. Benchmarks therefore cover both detection quality and scanner safety.
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](https://github.com/Pyhroff/ModelHawk/blob/main/LICENSE).
 
 ---
 
