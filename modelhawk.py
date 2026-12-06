@@ -115,17 +115,19 @@ MODEL_EXTS = {".pkl", ".pickle", ".pt", ".pth", ".bin", ".ckpt", ".joblib",
 # Patterns ordered by severity (most dangerous first). We break after the first
 # match per line so a line can produce only one finding.
 _YAML_PATTERNS: list[tuple] = [
-    (re.compile(rb"!!\s*python/object/apply\s*:([^\s\n]*)"), "CRITICAL",
+    (re.compile(rb"(?:!!|!<tag:yaml\.org,2002:)\s*python/object/apply\s*:([^\s\n>]*)"), "CRITICAL",
      "!!python/object/apply executes arbitrary Python callable on yaml.load()"),
-    (re.compile(rb"!!\s*python/object/new\s*:([^\s\n]*)"), "CRITICAL",
+    (re.compile(rb"(?:!!|!<tag:yaml\.org,2002:)\s*python/object/new\s*:([^\s\n>]*)"), "CRITICAL",
      "!!python/object/new constructs arbitrary Python class on yaml.load()"),
-    (re.compile(rb"!!\s*python/object\s*:([^\s\n]*)"), "HIGH",
+    (re.compile(rb"(?:!!|!<tag:yaml\.org,2002:)\s*python/object\s*:([^\s\n>]*)"), "HIGH",
      "!!python/object reconstructs Python object on yaml.load()"),
-    (re.compile(rb"!!\s*python/module\s*:([^\s\n]*)"), "HIGH",
+    (re.compile(rb"(?:!!|!<tag:yaml\.org,2002:)\s*python/module\s*:([^\s\n>]*)"), "HIGH",
      "!!python/module imports arbitrary Python module on yaml.load()"),
-    (re.compile(rb"!!\s*python/name\s*:([^\s\n]*)"), "MEDIUM",
+    (re.compile(rb"(?:!!|!<tag:yaml\.org,2002:)\s*python/name\s*:([^\s\n>]*)"), "MEDIUM",
      "!!python/name resolves arbitrary Python name on yaml.load()"),
-    (re.compile(rb"!!\s*python/[a-z]"), "LOW",
+    (re.compile(rb"%TAG\s+![^\s]*\s+tag:yaml\.org,2002:python/([^\s\n]*)"), "HIGH",
+     "%TAG directive aliases PyYAML Python tag namespace"),
+    (re.compile(rb"(?:!!|!<tag:yaml\.org,2002:)\s*python/[a-z]"), "LOW",
      "PyYAML Python tag present — dangerous if loaded without SafeLoader"),
 ]
 
@@ -241,17 +243,57 @@ def _looks_like_pickle(head: bytes) -> bool:
     return head[:2] in _PROTO_SIGS
 
 
+_MAX_SAFETENSORS_HEADER = 100 * 1024 * 1024  # 100 MiB spec cap
+
+
 def _is_safetensors(path: str) -> bool:
-    """safetensors = <u64 little-endian header length><JSON header><tensor bytes>."""
+    """Strictly validate safetensors = <u64 LE header length><JSON header><tensor bytes>.
+
+    Rejects ZIP polyglots and verifies the exact JSON header schema and tensor byte offsets.
+    """
     try:
-        with open(path, "rb") as f:
-            head = f.read(9)
-        if len(head) < 9:
+        if zipfile.is_zipfile(path):
             return False
-        n = int.from_bytes(head[:8], "little")
         size = os.path.getsize(path)
-        return 0 < n < size and head[8:9] == b"{"
-    except OSError:
+        if size < 10:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(8)
+            if len(head) < 8:
+                return False
+            n = int.from_bytes(head, "little")
+            if n < 2 or n > _MAX_SAFETENSORS_HEADER or 8 + n > size:
+                return False
+            raw_header = f.read(n)
+        if len(raw_header) != n or not raw_header.startswith(b"{"):
+            return False
+        header = json.loads(raw_header.decode("utf-8"))
+        if not isinstance(header, dict):
+            return False
+        data_len = size - 8 - n
+        for key, meta in header.items():
+            if key == "__metadata__":
+                if not isinstance(meta, dict):
+                    return False
+                continue
+            if not isinstance(meta, dict):
+                return False
+            dtype = meta.get("dtype")
+            shape = meta.get("shape")
+            offsets = meta.get("data_offsets")
+            if not isinstance(dtype, str) or not isinstance(shape, list):
+                return False
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(isinstance(v, int) and not isinstance(v, bool) for v in offsets)
+            ):
+                return False
+            start, end = offsets
+            if start < 0 or end < start or end > data_len:
+                return False
+        return True
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return False
 
 
@@ -428,7 +470,12 @@ def iter_pickle_streams(path: str):
 
 def scan_file(path: str) -> FileReport:
     ext = os.path.splitext(path)[1].lower()
-    if ext == ".safetensors" or _is_safetensors(path):
+    if ext == ".safetensors":
+        if _is_safetensors(path):
+            return FileReport(path, "SAFE", [],
+                              note="safetensors format — no pickle, no code-execution path")
+        # Spoofed or polyglot .safetensors file: fall through to scan as ZIP/pickle/YAML
+    elif ext not in (".yaml", ".yml", ".npy") and _is_safetensors(path):
         return FileReport(path, "SAFE", [],
                           note="safetensors format — no pickle, no code-execution path")
     if ext in (".yaml", ".yml"):
