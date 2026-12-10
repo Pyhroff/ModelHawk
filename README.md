@@ -2,25 +2,21 @@
 
 [![CI](https://github.com/Pyhroff/ModelHawk/actions/workflows/ci.yml/badge.svg)](https://github.com/Pyhroff/ModelHawk/actions/workflows/ci.yml)
 
-**A static malware scanner for serialized ML models — it detects code-execution backdoors hidden inside PyTorch / pickle model files *without* running them.**
-
-> A `.pt` / `.bin` / `.pkl` model file is not data — it's a program. ModelHawk reads the program and tells you if it bites.
-
-
+A static scanner for serialized ML model files. It finds code-execution payloads in PyTorch and pickle files by reading their opcodes, without loading them.
 
 ---
 
-## The 30-second pitch
+## Background
 
-PyTorch saves models with Python's **`pickle`**, and *unpickling* a file (`torch.load()` / `pickle.load()`) **executes instructions baked into it**. So "I downloaded a pretrained model from HuggingFace" can quietly mean *"I ran a stranger's code as me."* This is a real, active **AI supply-chain** attack vector — malicious models have been found hosted on public hubs in the wild — and it's the niche that tools like [`picklescan`](https://github.com/mmaitre314/picklescan), Protect AI's [`modelscan`](https://github.com/protectai/modelscan), and Trail of Bits' [`fickling`](https://github.com/trailofbits/fickling) exist to cover.
+PyTorch saves models with Python's `pickle`, and loading a pickle (`torch.load()` / `pickle.load()`) can run code stored in the file. Loading a pretrained model from a public hub can therefore mean running someone else's code. Malicious models have been found on public hubs, and tools such as [`picklescan`](https://github.com/mmaitre314/picklescan), Protect AI's [`modelscan`](https://github.com/protectai/modelscan) and Trail of Bits' [`fickling`](https://github.com/trailofbits/fickling) exist to catch them.
 
-**ModelHawk** is a clean, dependency-free implementation of that idea, built end to end:
+ModelHawk is a small, dependency-free scanner for the same problem. The repository has three parts:
 
-- 🦅 **The scanner** — statically disassembles the pickle opcode stream and flags the primitives that turn *load* into *execute*.
-- 💣 **The offensive half** (`make_samples.py`) — crafts a real (but harmless) malicious model so you can watch the scanner catch an exploit chain *you* authored.
-- 🧪 **A self-test** that proves detection works on both pickle encodings **and** that scanning never detonates a payload.
+- **The scanner** (`modelhawk.py`) disassembles the pickle opcode stream and flags the imports and calls that make loading run code.
+- **A sample generator** (`make_samples.py`) builds harmless malicious models, so you can see the scanner catch a payload you wrote yourself.
+- **Tests** check detection on both pickle protocols and check that scanning never runs a payload.
 
-Stdlib only. No `torch`, no `numpy`, no network, no dependencies.
+Standard library only: no `torch`, no `numpy`, no network access.
 
 ---
 
@@ -37,7 +33,7 @@ class Payload:
 
 Pickle that object into a `.pkl` (or drop it inside a `.pt` zip as `data.pkl`) and ship it. The victim doesn't run anything "suspicious" — they just **load a model**.
 
-> Building the file is safe: `pickle.dumps` only *records* the `(callable, args)` tuple — it never invokes the callable. Execution happens only on **load**. ModelHawk exploits exactly this asymmetry: it inspects the recorded opcodes and never loads.
+> Building the file is safe: `pickle.dumps` only *records* the `(callable, args)` tuple — it never invokes the callable. Execution happens only on **load**. ModelHawk relies on this: it reads the recorded opcodes and never loads the file.
 
 ---
 
@@ -72,7 +68,7 @@ Each imported global is scored by a **severity table** (full lists in `modelhawk
 - **MEDIUM** — `base64`/`zlib`/`codecs` (payload obfuscation), or any *unrecognized* import → "manual review."
 - **INFO / SAFE** — expected ML machinery (`collections.OrderedDict`, `torch.*`, `numpy.*` rebuild functions).
 
-> **Design note — low false positives by construction.** Real models routinely pickle references to their *own* custom classes (`GLOBAL mymodel MyNet`). Those land as **MEDIUM "manual review,"** and because the CI gate defaults to `--fail-on HIGH`, legitimate models with custom classes **pass cleanly** — you get the signal without the false alarm. Only genuine code-execution sinks (`os`/`subprocess`/`builtins.exec`/…) reach CRITICAL and fail the build.
+> **Custom classes.** Real models often pickle references to their own classes (`GLOBAL mymodel MyNet`). These are reported as MEDIUM (manual review). Because `--fail-on` defaults to `HIGH`, a model with custom classes passes, while imports such as `os`, `subprocess` or `builtins.exec` (CRITICAL) and `socket` or `shutil` (HIGH) fail the build.
 
 ### Scan pipeline
 
@@ -96,9 +92,7 @@ flowchart TD
     X -->|"not met"| E0["exit 0"]
 ```
 
-### Two subtleties that bite people who reason from memory
-
-ModelHawk handles both because they were verified empirically, not assumed:
+### Two naming details a denylist has to handle
 
 1. **`os.system` is `nt.system`.** On Windows, `pickle.dumps(os.system)` serializes the module as **`nt`** (`posix` on Linux) — the OS backend, not `os`. A denylist that only knows `os` misses every Windows-built payload. ModelHawk covers the whole `os`/`nt`/`posix` family.
 2. **`exec` changes name by protocol.** Protocol 2 emits **`__builtin__.exec`** (the Python-2 module name, kept for back-compat); protocol 5 emits **`builtins.exec`**. The demo below shows both — and both are flagged.
@@ -158,7 +152,7 @@ Scanning the crafted corpus (`python demo.py`):
 scanned 7 file(s)  ->  CRITICAL:5  SAFE:2
 ```
 
-The `--disasm` view of one malicious sample — the smoking gun, opcode by opcode:
+The `--disasm` view of one malicious sample:
 
 ```
     0: \x80 PROTO      2
@@ -196,7 +190,7 @@ PASS  test_zip_member_resource_limits
 
 ## The fix: `safetensors`
 
-The root cause is that pickle is Turing-complete *by design*. The industry fix is [**safetensors**](https://github.com/huggingface/safetensors): a dumb, code-free container — an 8-byte length, a JSON header of tensor shapes/offsets, then raw bytes. There is no `__reduce__`, no opcode VM, **no code path**. ModelHawk recognizes it and reports `SAFE`. **Prefer `safetensors`; treat `.pkl`/`.pt`/`.bin` from untrusted sources as code.**
+The root cause is that pickle can call arbitrary functions by design. The standard fix is [**safetensors**](https://github.com/huggingface/safetensors): a simple container with an 8-byte length, a JSON header of tensor shapes and offsets, then raw bytes. It has no `__reduce__` and no opcode VM, so loading it cannot run code. ModelHawk recognizes it and reports `SAFE`. **Prefer `safetensors`; treat `.pkl`/`.pt`/`.bin` from untrusted sources as code.**
 
 ---
 
@@ -212,11 +206,11 @@ ModelHawk/
 └─ LICENSE                 # MIT
 ```
 
-## Limitations & future work (honest scope)
+## Limitations
 
 - `STACK_GLOBAL` resolution uses a **recent-strings heuristic** (the last two pushed strings), the same pragmatic approach `picklescan` takes — not a full pickle stack-machine. Adversarial opcode reordering could evade it; a complete VM is the natural next step.
 - `torch.*` / `numpy.*` are trusted as benign machinery to keep false positives low. A determined attacker abusing a gadget *inside* an allowlisted module wouldn't be flagged — gadget-chain analysis is future work.
-- Container coverage is `.pkl` + PyTorch `.zip`/`.pt` + `safetensors`. `.npy`/`.npz` object arrays, `joblib`, and `dill` extensions are recognized as model files but not yet deeply parsed.
+- `joblib` files compressed with zlib or lz4 are reported as MEDIUM (opaque stream) instead of being scanned; decompress them to confirm.
 
 ## References
 
@@ -231,12 +225,8 @@ ModelHawk/
 - [Threat model](https://github.com/Pyhroff/ModelHawk/blob/main/docs/THREAT_MODEL.md)
 - [Evaluation methodology](https://github.com/Pyhroff/ModelHawk/blob/main/docs/EVALUATION.md)
 
-ModelHawk treats the **no-deserialization invariant** as a first-class security property: the scanner should inspect hostile artifacts without executing them. Benchmarks therefore cover both detection quality and scanner safety.
+The scanner must never run what it inspects, so the evaluation covers scanner safety as well as detection quality.
 
 ## License
 
 Released under the [MIT License](https://github.com/Pyhroff/ModelHawk/blob/main/LICENSE).
-
----
-
-*Built as a portfolio project on AI × security supply chain. Author: Pyhroff.*
